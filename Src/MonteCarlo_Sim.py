@@ -58,7 +58,7 @@ def compute_min_clearance(trajectory: Any, world: World) -> Optional[float]:
 
     pts = np.asarray([p[:2] for p in trajectory], dtype=np.float64)
     centers = np.array(
-        [getattr(o, "c", getattr(o, "center")) for o in obstacles],
+        [getattr(o, "c", getattr(o, "center", np.zeros(2))) for o in obstacles],
         dtype=np.float64,
     )
     radii = np.array(
@@ -270,7 +270,8 @@ def evaluate_trajectory_risk(
 def log_comparison_summary(results: dict[str, list[TrialResult]]) -> None:
     header = (
         f"{'Planner':<22} | {'Success':>14} | {'MeanPlan(s)':>11} | "
-        f"{'AvgRisk':>10} | {'AggRisk':>10} | {'Exposure':>10}"
+        f"{'TimeAvgRisk':>11} | {'RiskInt(s)':>10} | {'MaxRisk':>8} | "
+        f"{'ExpTime(s)':>10} | {'Exp(%)':>7}"
     )
     logging.info("-" * len(header))
     logging.info(header)
@@ -286,17 +287,21 @@ def log_comparison_summary(results: dict[str, list[TrialResult]]) -> None:
         rate = (100.0 * wins / n) if n > 0 else 0.0
 
         mean_plan = _mean_valid([t.plan_time_s for t in trials])
-        mean_avg_risk = _mean_valid([t.avg_risk for t in trials])
-        mean_agg_risk = _mean_valid([t.agg_risk for t in trials])
-        mean_exposure = _mean_valid([t.total_exposure for t in trials])
+        mean_time_avg_risk = _mean_valid([t.time_avg_risk for t in trials])
+        mean_risk_int_s = _mean_valid([t.risk_integral_s for t in trials])
+        mean_max_risk = _mean_valid([t.max_risk for t in trials])
+        mean_exp_time = _mean_valid([t.exposure_time_s for t in trials])
+        mean_exp_pct = _mean_valid([t.exposed_pct for t in trials])
 
         logging.info(
             f"{name:<22} | {wins:>4}/{n:<4} ({rate:4.1f}%) | "
-            f"{mean_plan:>11.4f} | {mean_avg_risk:>10.4f} | "
-            f"{mean_agg_risk:>10.2f} | {mean_exposure:>10.2f}"
+            f"{mean_plan:>11.4f} | {mean_time_avg_risk:>11.4f} | "
+            f"{mean_risk_int_s:>10.2f} | {mean_max_risk:>8.4f} | "
+            f"{mean_exp_time:>10.2f} | {mean_exp_pct:>6.1f}%"
         )
 
     logging.info("-" * len(header))
+
 
 from collections import Counter
 
@@ -419,6 +424,9 @@ def run_planner_benchmark(
     for i in range(num_iterations):
         trial_seed = base_seed + i
         base_world = generate_mc_world(world_cfg, seed=trial_seed)
+        obstacle_density = compute_obstacle_density(base_world)
+        straight_line_dist = float(np.linalg.norm(base_world.Goal - base_world.Start))
+
 
         # Build once per world (all planners share identical static obstacles)
         risk_evaluator = RiskEvaluation(
@@ -479,13 +487,12 @@ def run_planner_benchmark(
                 max_time=max_time,
                 min_clearance=min_clearance,
             )
-
             # Only compute risk stats on successful runs so partial/crashed paths do not bias averages
             risk_stats = (
                 evaluate_trajectory_risk_full(
                     trajectory=traj,
                     risk_evaluator=risk_evaluator,
-                    vehicle_speed=agent_speed,
+                    agent_speed=agent_speed,  # Fixed: was vehicle_speed
                     exposure_threshold=exposure_threshold,
                 )
                 if sim_log.success
@@ -496,13 +503,6 @@ def run_planner_benchmark(
                 }
             )
 
-                if sim_log.success
-                else {
-                    "avg_risk": None, "max_risk": None, "p95_risk": None,
-                    "agg_risk": None, "total_exposure": None,
-                    "risk_integral": None, "exposed_pct": None,
-                }
-            )
 
             exec_len = exec_geom["length"]
             stretch_ratio = (
@@ -540,13 +540,15 @@ def run_planner_benchmark(
             )
             results[spec.name].append(trial)
 
-            if log_per_run and trial.success and trial.avg_risk is not None:
+            if log_per_run and trial.success and trial.time_avg_risk is not None:
                 logging.info(
                     f"[Trial {i:03d} | Seed {trial_seed} | {spec.name}] "
-                    f"AvgRisk={trial.avg_risk:.4f} | "
-                    f"AggRisk={trial.agg_risk:.2f} | "
-                    f"Exposure={trial.total_exposure:.2f}"
+                    f"TimeAvgRisk={trial.time_avg_risk:.4f} | "
+                    f"RiskInt(s)={trial.risk_integral_s:.2f} | "
+                    f"MaxRisk={trial.max_risk:.4f} | "
+                    f"ExpTime={trial.exposure_time_s:.2f}s ({trial.exposed_pct:.1f}%)"
                 )
+
 
             step += 1
             progressbar(time_s=step)
@@ -560,13 +562,14 @@ def run_planner_benchmark(
     log_failure_breakdown(results)
 
 
-    save_benchmark_run(
+    reporter = BenchmarkReporter(
         results=results,
         world_cfg=world_cfg,
         planners=planners,
         case_name=case_name,
         num_iterations=num_iterations,
         base_seed=base_seed,
+        baseline_planner=planners[0].name if planners else None,
         extra_meta={
             "agent_speed": agent_speed,
             "max_time": max_time,
@@ -576,7 +579,11 @@ def run_planner_benchmark(
         },
     )
 
+    reporter.log_console_summary()
+    reporter.save_all(generate_plots=True)
+
     return results
+
 
 
 if __name__ == "__main__":

@@ -1,0 +1,265 @@
+from __future__ import annotations
+
+import os
+
+# Must be set BEFORE importing numpy / scipy / matplotlib for clean single-threaded
+# timing and headless execution on a server.
+for _var in (
+    "OMP_NUM_THREADS",
+    "OPENBLAS_NUM_THREADS",
+    "MKL_NUM_THREADS",
+    "VECLIB_MAXIMUM_THREADS",
+    "NUMEXPR_NUM_THREADS",
+):
+    os.environ.setdefault(_var, "1")
+
+import matplotlib
+matplotlib.use("Agg")
+
+import argparse
+import gc
+import json
+import logging
+import platform
+import sys
+import time
+from datetime import datetime
+from pathlib import Path
+
+import matplotlib.pyplot as plt
+import numpy as np
+
+from BenchmarkRunner import PlannerSpec, WorldGenConfig, run_planner_benchmark
+from RiskAwareRRTStar import RiskAwareRRTStar_Planner
+from Run_DynamicsCampaign1 import run_campaign1
+from Run_DynamicsCampaign3 import run_campaign3
+from Run_MonteCarlo import configure_logging
+from SimpleAStar import AStarGridPlanner
+from SimpleRRT import RRT_Planner
+from SimpleRRTStar import RRTStar_Planner
+from VerifyDynamic_Layer1 import run_layer1_crossing
+
+
+# Locked paper-wide parameters (single source of truth)
+LOCKED_W_RISK = 2.0
+AGENT_SPEED = 40.0
+STATIC_DCLEAR = 100.0
+STATIC_MAX_TIME_CAP = 60.0   # Strictly iteration-capped at max_iter=10000; valid JSON
+
+
+def _static_world_cfg() -> WorldGenConfig:
+    return WorldGenConfig(
+        bounds=((0.0, 6076.0), (0.0, 6076.0)),
+        start=np.array([10.0, 10.0], dtype=np.float64),
+        goal=np.array([6000.0, 6000.0], dtype=np.float64),
+        num_obstacles=(20, 50),
+        radius_range=(100.0, 300.0),
+        start_goal_clearance=250.0,
+        min_obstacle_gap=50.0,
+        allow_overlap=False,
+    )
+
+
+def run_campaign0_weight_sweep(n_trials: int, out_root: Path) -> Path:
+    common_rrt = {
+        "step_size": 50.0,
+        "max_iter": 10000,
+        "search_radius": 120.0,
+        "collision_step": 10.0,
+        "SM": 10.0,
+    }
+    planners = [
+        PlannerSpec("RRT* (step=50)", RRTStar_Planner, {**common_rrt}),
+        *[
+            PlannerSpec(
+                f"Risk-Aware RRT* (w_risk={w})",
+                RiskAwareRRTStar_Planner,
+                {
+                    **common_rrt,
+                    "max_time": STATIC_MAX_TIME_CAP,
+                    "vehicle_speed": AGENT_SPEED,
+                    "static_dclear": STATIC_DCLEAR,
+                    "w_risk": w,
+                },
+            )
+            for w in (0.0, 0.5, 1.0, 2.0, 3.5, 10.0, 25.0, 50.0)
+        ],
+    ]
+
+    _, run_dir = run_planner_benchmark(
+        world_cfg=_static_world_cfg(),
+        planners=planners,
+        num_iterations=n_trials,
+        base_seed=0,
+        agent_speed=AGENT_SPEED,
+        max_time=300.0,
+        case_name="C0_Risk_Weight_Sweep",
+        risk_resolution=1.0,
+        static_dclear=STATIC_DCLEAR,
+        exposure_threshold=0.0,
+        baseline_planner=planners[0].name,
+        generate_plots=True,
+        output_root=out_root,
+        log_per_run=False,
+    )
+    return Path(run_dir)
+
+
+def run_campaign1_static_holdout(n_trials: int, out_root: Path) -> Path:
+    planners = [
+        PlannerSpec("A* (res=10)", AStarGridPlanner, {"resolution": 10.0, "SM": 10.0, "vehicle_radius": 0.0}),
+        PlannerSpec("A* (res=25)", AStarGridPlanner, {"resolution": 25.0, "SM": 10.0, "vehicle_radius": 0.0}),
+        PlannerSpec(
+            "RRT (step=50)",
+            RRT_Planner,
+            {"step_size": 50.0, "max_iter": 10000, "SM": 10.0, "collision_step": 10.0},
+        ),
+        PlannerSpec(
+            "RRT* (step=50.0)",
+            RRTStar_Planner,
+            {"step_size": 50.0, "max_iter": 10000, "search_radius": 120.0, "collision_step": 10.0, "SM": 10.0},
+        ),
+        PlannerSpec(
+            "Risk-Aware RRT* (step=25.0)",
+            RiskAwareRRTStar_Planner,
+            {
+                "step_size": 25.0,
+                "max_iter": 10000,
+                "max_time": STATIC_MAX_TIME_CAP,
+                "search_radius": 80.0,
+                "vehicle_speed": AGENT_SPEED,
+                "static_dclear": STATIC_DCLEAR,
+                "w_risk": LOCKED_W_RISK,
+                "collision_step": 10.0,
+                "SM": 10.0,
+            },
+        ),
+        PlannerSpec(
+            "Risk-Aware RRT* (step=50.0)",
+            RiskAwareRRTStar_Planner,
+            {
+                "step_size": 50.0,
+                "max_iter": 10000,
+                "max_time": STATIC_MAX_TIME_CAP,
+                "search_radius": 120.0,
+                "vehicle_speed": AGENT_SPEED,
+                "static_dclear": STATIC_DCLEAR,
+                "w_risk": LOCKED_W_RISK,
+                "collision_step": 10.0,
+                "SM": 10.0,
+            },
+        ),
+    ]
+
+    _, run_dir = run_planner_benchmark(
+        world_cfg=_static_world_cfg(),
+        planners=planners,
+        num_iterations=n_trials,
+        base_seed=1000,
+        agent_speed=AGENT_SPEED,
+        max_time=300.0,
+        case_name="C1_STATIC_CLUTTER_BENCHMARK",
+        risk_resolution=1.0,
+        static_dclear=STATIC_DCLEAR,
+        exposure_threshold=0.0,
+        baseline_planner=planners[0].name,
+        generate_plots=True,
+        output_root=out_root,
+        log_per_run=False,
+    )
+    return Path(run_dir)
+
+
+def run_dynamic_layer1(out_root: Path) -> Path:
+    fig_dir = out_root / "C2a_Layer1_Verification"
+    fig_dir.mkdir(parents=True, exist_ok=True)
+    run_layer1_crossing(save_dir=fig_dir, show=False)
+    return fig_dir
+
+
+def run_campaign2_crossing(n_trials: int, out_root: Path) -> Path:
+    return Path(
+        run_campaign1(
+            n_trials=n_trials,
+            base_seed=2000,
+            output_root=out_root,
+            show_plot=False,
+        )
+    )
+
+
+def run_campaign3_clutter_multi(n_trials: int, out_root: Path) -> Path:
+    return Path(
+        run_campaign3(
+            n_trials=n_trials,
+            base_seed=5000,
+            output_root=out_root,
+            show_plot=False,
+        )
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Consecutive SciTech benchmark suite runner.")
+    parser.add_argument("--trials", type=int, default=10, help="Trials per level/campaign (use 100 for final run).")
+    parser.add_argument("--tag", type=str, default="SERVER_CLEAN", help="Suffix tag for master output folder.")
+    args = parser.parse_args()
+
+    configure_logging(logging.INFO)
+
+    for noisy_logger in ("fontTools", "matplotlib", "PIL"):
+        logging.getLogger(noisy_logger).setLevel(logging.WARNING)
+
+    stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+    session_dir = Path(__file__).resolve().parent / "results" / f"{stamp}_{args.tag}_n{args.trials}"
+    session_dir.mkdir(parents=True, exist_ok=True)
+
+    manifest = {
+        "started_at": datetime.now().isoformat(),
+        "trials_per_campaign": args.trials,
+        "locked_w_risk": LOCKED_W_RISK,
+        "environment": {
+            "hostname": platform.node(),
+            "platform": platform.platform(),
+            "processor": platform.processor(),
+            "cpu_count": os.cpu_count(),
+            "python": sys.version.split()[0],
+            "numpy": np.__version__,
+            "omp_num_threads": os.environ.get("OMP_NUM_THREADS"),
+        },
+        "campaigns": {},
+    }
+
+    suite = [
+        ("Campaign0_WeightSweep",   lambda: run_campaign0_weight_sweep(args.trials, session_dir)),
+        ("Campaign1_StaticHoldout", lambda: run_campaign1_static_holdout(args.trials, session_dir)),
+        ("DynamicVerify_Layer1",    lambda: run_dynamic_layer1(session_dir)),
+        ("Campaign2_CrossingSweep", lambda: run_campaign2_crossing(args.trials, session_dir)),
+        ("Campaign3_ClutterMulti",  lambda: run_campaign3_clutter_multi(args.trials, session_dir)),
+    ]
+
+    t_suite_0 = time.perf_counter()
+    for name, fn in suite:
+        logging.info(f"========== STARTING {name} (n={args.trials}) ==========")
+        t0 = time.perf_counter()
+        out_path = fn()
+        elapsed = time.perf_counter() - t0
+        manifest["campaigns"][name] = {
+            "elapsed_s": round(elapsed, 2),
+            "output_dir": str(out_path),
+        }
+        # Save manifest after every stage so partial progress is always recorded
+        (session_dir / "server_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+        logging.info(f"========== FINISHED {name} in {elapsed:.1f} s -> {out_path} ==========")
+
+        plt.close("all")
+        gc.collect()
+
+    manifest["finished_at"] = datetime.now().isoformat()
+    manifest["total_elapsed_s"] = round(time.perf_counter() - t_suite_0, 2)
+    (session_dir / "server_manifest.json").write_text(json.dumps(manifest, indent=2), encoding="utf-8")
+    logging.info(f"ALL CAMPAIGNS COMPLETE in {manifest['total_elapsed_s']:.1f} s | Session: {session_dir}")
+
+
+if __name__ == "__main__":
+    main()

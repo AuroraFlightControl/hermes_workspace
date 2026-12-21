@@ -616,7 +616,7 @@ if __name__ == "__main__":
     results = run_planner_benchmark(
         world_cfg=world_cfg,
         planners=planners,
-        num_iterations=10,
+        num_iterations=5,
         base_seed=42,
     )
 

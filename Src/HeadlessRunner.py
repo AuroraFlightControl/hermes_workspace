@@ -134,6 +134,12 @@ class SimLog:
     sep_violation: bool = False
     sep_violation_time_s: float = 0.0
 
+    # Phase 2 fixed-wing / trackability telemetry (empty for HolonomicAgent)
+    cte_history_ft: List[float] = field(default_factory=list)
+    omega_history_rad_s: List[float] = field(default_factory=list)
+    heading_history_rad: List[float] = field(default_factory=list)
+    omega_max_rad_s: Optional[float] = None
+
 
 # ---------------------------------------------------------------------------
 # Internal Helpers
@@ -151,12 +157,15 @@ def _call_planner(
     start: np.ndarray,
     t_start: float = 0.0,
     max_time: Optional[float] = None,
+    start_heading: Optional[float] = None,
 ) -> Any:
-    """Calls planner.plan() cleanly whether or not it accepts `t_start` or `max_time`."""
+    """Calls planner.plan() cleanly whether or not it accepts `t_start`, `start_heading`, or `max_time`."""
     sig = inspect.signature(planner.plan)
     kwargs: Dict[str, Any] = {"start": start.copy()}
     if "t_start" in sig.parameters:
         kwargs["t_start"] = float(t_start)
+    if start_heading is not None and "start_heading" in sig.parameters:
+        kwargs["start_heading"] = float(start_heading)
 
     had_max_time = hasattr(planner, "max_time")
     prev_max_time = getattr(planner, "max_time", None) if had_max_time else None
@@ -292,6 +301,28 @@ def _extract_commit_prefix(
     # Path terminates before t_buf expires (already approaching goal)
     return prefix, poly[-1].copy(), True
 
+def _get_commit_handoff(
+    agent: Any,
+    rem_plan: List[np.ndarray],
+    t_buf: float,
+    dt: float,
+    goal: np.ndarray,
+    goal_tol: float,
+) -> Tuple[List[np.ndarray], np.ndarray, Optional[float], bool]:
+    """
+    Returns (prefix_waypoints, p_commit, psi_commit_or_None, reaches_goal_within_buf).
+    Uses kinematic rollout for DubinsAgent; straight-line arc walk for HolonomicAgent.
+    """
+    if hasattr(agent, "predict_commit_state"):
+        p_commit, psi_commit, prefix_arr = agent.predict_commit_state(t_buf, dt)
+        prefix = [np.asarray(pt[:2], dtype=np.float64) for pt in prefix_arr]
+        at_goal = float(np.linalg.norm(p_commit[:2] - goal[:2])) <= goal_tol
+        return prefix, p_commit, float(psi_commit), at_goal
+
+    prefix, p_commit, at_goal = _extract_commit_prefix(
+        agent.position, rem_plan, agent.speed, t_buf
+    )
+    return prefix, p_commit, None, at_goal
 
 def _default_deterministic_monitor(
     pts: np.ndarray,
@@ -321,7 +352,7 @@ def _default_deterministic_monitor(
 
 def run_sim(
     world: World,
-    agent: HolonomicAgent,
+    agent: Any,
     dt: float = 0.05,
     max_time: float = 60.0,
     goal_tol: float = 10.0,
@@ -401,12 +432,24 @@ def run_sim(
     replan_seq = 0
     base_planner_seed = getattr(agent.planner, "seed", 0) or 0
 
+    has_fw_telemetry = hasattr(agent, "last_cte_ft") and hasattr(agent, "omega")
+    cte_history: List[float] = []
+    omega_history: List[float] = []
+    heading_history: List[float] = []
+    omega_max_rad_s: Optional[float] = (
+        float(agent.omega_max) if hasattr(agent, "omega_max") else None
+    )
+
     for k in range(n_steps + 1):
         sim_t = k * dt
         trajectory.append(agent.state.copy())
         timestamps.append(sim_t)
         for intr in intruders:
             traffic_trajectories[intr.id].append(intr.position.copy())
+        if has_fw_telemetry:
+            cte_history.append(float(agent.last_cte_ft))
+            omega_history.append(float(agent.omega))
+            heading_history.append(float(agent.heading))
 
         # A. Static Obstacle Collision Check (Ground Truth)
         if not world.is_collision_free(point=agent.position):
@@ -426,6 +469,10 @@ def run_sim(
                 min_traffic_sep_ft=min_traffic_sep_ft,
                 sep_violation=sep_violation,
                 sep_violation_time_s=sep_violation_time_s,
+                cte_history_ft=cte_history,
+                omega_history_rad_s=omega_history,
+                heading_history_rad=heading_history,
+                omega_max_rad_s=omega_max_rad_s,
             )
 
         # B. Dynamic Traffic Separation & Physical Collision Check (Ground Truth)
@@ -453,6 +500,10 @@ def run_sim(
                         min_traffic_sep_ft=min_traffic_sep_ft,
                         sep_violation=True,
                         sep_violation_time_s=sep_violation_time_s,
+                        cte_history_ft=cte_history,
+                        omega_history_rad_s=omega_history,
+                        heading_history_rad=heading_history,
+                        omega_max_rad_s=omega_max_rad_s,
                     )
 
                 if dist < dynamic_cfg.min_sep_ft:
@@ -474,6 +525,10 @@ def run_sim(
                             min_traffic_sep_ft=min_traffic_sep_ft,
                             sep_violation=True,
                             sep_violation_time_s=sep_violation_time_s,
+                            cte_history_ft=cte_history,
+                            omega_history_rad_s=omega_history,
+                            heading_history_rad=heading_history,
+                            omega_max_rad_s=omega_max_rad_s,
                         )
 
         # C. Goal Completion Check
@@ -493,6 +548,10 @@ def run_sim(
                 min_traffic_sep_ft=min_traffic_sep_ft,
                 sep_violation=sep_violation,
                 sep_violation_time_s=sep_violation_time_s,
+                cte_history_ft=cte_history,
+                omega_history_rad_s=omega_history,
+                heading_history_rad=heading_history,
+                omega_max_rad_s=omega_max_rad_s,
             )
 
         # D. 2 Hz ADS-B Belief Refresh & Algorithm 1 Replanning Monitor
@@ -533,8 +592,8 @@ def run_sim(
                 if hard_breach or soft_trigger:
                     trigger_type = "HARD_BREACH" if hard_breach else "SOFT_RISK"
                     t_buf = max(dynamic_cfg.commit_buffer_s, dynamic_cfg.replan_budget_s)
-                    prefix, p_commit, at_goal = _extract_commit_prefix(
-                        agent.position, rem_plan, agent.speed, t_buf
+                    prefix, p_commit, psi_commit, at_goal = _get_commit_handoff(
+                        agent, rem_plan, t_buf, dt, world.Goal, goal_tol
                     )
 
                     if not at_goal:
@@ -549,6 +608,7 @@ def run_sim(
                             start=p_commit,
                             t_start=t_commit,
                             max_time=dynamic_cfg.replan_budget_s,
+                            start_heading=psi_commit,
                         )
                         tc = time.perf_counter() - rp_t0
 
@@ -631,4 +691,8 @@ def run_sim(
         min_traffic_sep_ft=min_traffic_sep_ft,
         sep_violation=sep_violation,
         sep_violation_time_s=sep_violation_time_s,
+        cte_history_ft=cte_history,
+        omega_history_rad_s=omega_history,
+        heading_history_rad=heading_history,
+        omega_max_rad_s=omega_max_rad_s,
     )

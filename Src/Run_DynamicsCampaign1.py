@@ -14,7 +14,7 @@ from scipy.stats import wilcoxon
 
 from ProgressBar import SimulationProgressBar
 
-from Agent import HolonomicAgent
+from Agent import HolonomicAgent, VehicleConfig, build_agent
 from HeadlessRunner import DynamicSimConfig, GroundTruthIntruder, run_sim
 from Risk_Eval import make_belief_builder, make_traffic_risk_monitor
 from RiskAwareRRTStar import RiskAwareRRTStar_Planner
@@ -168,6 +168,7 @@ def run_campaign1(
     base_seed: int = 2000,
     output_root: Optional[Path] = None,
     show_plot: bool = False,
+    vehicle_cfg: Optional[VehicleConfig] = None,
 ) -> Path:
     bounds = ((0.0, 2000.0), (0.0, 2000.0))
     start = np.array([200.0, 1000.0], dtype=np.float64)
@@ -244,14 +245,22 @@ def run_campaign1(
                         Obstacles=[],
                         Traffic=[],
                     )
-                    agent = HolonomicAgent(
-                        position=start.copy(),
-                        velocity=np.zeros(2, dtype=np.float64),
-                        current_trgt=goal.copy(),
-                        world=world,
-                        radius=5.0,
-                        speed=own_speed,
-                    )
+                    if vehicle_cfg is None:
+                        agent = HolonomicAgent(
+                            position=start.copy(),
+                            velocity=np.zeros(2, dtype=np.float64),
+                            current_trgt=goal.copy(),
+                            world=world,
+                            radius=5.0,
+                            speed=own_speed,
+                        )
+                    else:
+                        agent = build_agent(
+                            world=world,
+                            vehicle_cfg=vehicle_cfg,
+                            start_heading=0.0,
+                        )
+
                     agent.planner = RiskAwareRRTStar_Planner(
                         world=world,
                         name=label,

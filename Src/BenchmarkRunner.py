@@ -11,7 +11,7 @@ from typing import Any, Optional
 
 import numpy as np
 
-from Agent import HolonomicAgent
+from Agent import HolonomicAgent, VehicleConfig, DubinsAgent
 from BenchmarkReporter import BenchmarkReporter, TrialResult
 from HeadlessRunner import SimLog, run_sim
 from ProgressBar import SimulationProgressBar
@@ -320,6 +320,56 @@ def _extract_planner_iterations(planner_log: Any) -> Optional[int]:
         return int(info["iterations"])
     return None
 
+def evaluate_trackability_metrics(
+    sim_log: Any,
+    sm_ft: float = 10.0,
+    planned_path_len: Optional[float] = None,
+    executed_path_len: Optional[float] = None,
+) -> dict[str, Optional[float]]:
+    """
+    Extracts fixed-wing tracking and turn-rate metrics from SimLog.
+    Returns all-None dictionary for HolonomicAgent runs (empty telemetry arrays).
+    """
+    empty: dict[str, Optional[float]] = {
+        "cte_mean_ft": None,
+        "cte_p95_ft": None,
+        "cte_max_ft": None,
+        "cte_within_sm_pct": None,
+        "turn_sat_frac": None,
+        "omega_rms_rad_s": None,
+        "exec_plan_len_ratio": None,
+    }
+
+    cte_raw = getattr(sim_log, "cte_history_ft", None)
+    omega_raw = getattr(sim_log, "omega_history_rad_s", None)
+    omega_max = getattr(sim_log, "omega_max_rad_s", None)
+
+    if not cte_raw or len(cte_raw) <= 1:
+        return empty
+
+    cte = np.asarray(cte_raw[1:], dtype=np.float64)
+    omega = np.asarray(omega_raw[1:], dtype=np.float64) if (omega_raw and len(omega_raw) > 1) else np.empty(0)
+
+    out = dict(empty)
+    out["cte_mean_ft"] = float(np.mean(cte))
+    out["cte_p95_ft"] = float(np.percentile(cte, 95))
+    out["cte_max_ft"] = float(np.max(cte))
+    out["cte_within_sm_pct"] = float(100.0 * np.mean(cte <= float(sm_ft)))
+
+    if omega.size > 0:
+        out["omega_rms_rad_s"] = float(np.sqrt(np.mean(omega * omega)))
+        if omega_max is not None and omega_max > 1e-9:
+            out["turn_sat_frac"] = float(np.mean(np.abs(omega) >= 0.99 * float(omega_max)))
+
+    if (
+        planned_path_len is not None
+        and executed_path_len is not None
+        and planned_path_len > 1e-6
+    ):
+        out["exec_plan_len_ratio"] = float(executed_path_len / planned_path_len)
+
+    return out
+
 
 # ---------------------------------------------------------------------------
 # Paired Monte Carlo Benchmark Runner
@@ -340,6 +390,8 @@ def run_planner_benchmark(
     generate_plots: bool = True,
     output_root: Optional[Path] = None,
     log_per_run: bool = False,
+    vehicle_cfg: Optional[VehicleConfig] = None,
+    sm_ft: float = 10.0,
 ) -> tuple[dict[str, list[TrialResult]], Path]:
     """
     Executes N paired Monte Carlo trials across all PlannerSpecs, logs a structured
@@ -377,13 +429,27 @@ def run_planner_benchmark(
         for spec in planners:
             world = copy.deepcopy(base_world)
 
-            agent = HolonomicAgent(
-                position=world.Start.copy(),
-                velocity=np.array([0.0, 0.0], dtype=np.float64),
-                current_trgt=world.Goal.copy(),
-                world=world,
-                speed=agent_speed,
-            )
+            if vehicle_cfg is not None and vehicle_cfg.vehicle_type == "fixed_wing":
+                agent = DubinsAgent(
+                    position=world.Start.copy(),
+                    velocity=np.zeros(2, dtype=np.float64),
+                    current_trgt=world.Goal.copy(),
+                    world=world,
+                    vehicle_cfg=vehicle_cfg,
+                    heading=None,  # Auto-align to first leg of initial plan at t=0
+                )
+                eff_speed = float(vehicle_cfg.cruise_speed_fps)
+            else:
+                agent = HolonomicAgent(
+                    position=world.Start.copy(),
+                    velocity=np.zeros(2, dtype=np.float64),
+                    current_trgt=world.Goal.copy(),
+                    world=world,
+                    speed=agent_speed,
+                    vehicle_cfg=vehicle_cfg,
+                )
+                eff_speed = float(agent.speed)
+
             agent.planner = spec.build(world=world, planner_seed=planner_seed)
             agent.plan = None
 
@@ -414,8 +480,8 @@ def run_planner_benchmark(
 
             exec_len = exec_geom["length"]
             sim_flight_time_s = getattr(sim_log, "sim_time", None)
-            if sim_flight_time_s is None and exec_len is not None and agent_speed > 0:
-                sim_flight_time_s = exec_len / agent_speed
+            if sim_flight_time_s is None and exec_len is not None and eff_speed > 0:
+                sim_flight_time_s = exec_len / eff_speed
 
             plan_ok, exec_ok, fail_stage, fail_reason, planner_reason = classify_trial_outcome(
                 sim_log=sim_log,
@@ -431,7 +497,7 @@ def run_planner_benchmark(
                 risk_stats = evaluate_trajectory_risk_full(
                     trajectory=traj,
                     risk_evaluator=risk_evaluator,
-                    agent_speed=agent_speed,
+                    agent_speed=eff_speed,
                     exposure_threshold=exposure_threshold,
                 )
             else:
@@ -444,6 +510,14 @@ def run_planner_benchmark(
                     "exposed_pct": None,
                     "risk_integral_dist": None,
                 }
+
+
+            track_states = evaluate_trackability_metrics(
+                sim_log=sim_log,
+                sm_ft=sm_ft,
+                planned_path_len=planned_geom["length"],
+                executed_path_len=exec_geom["length"],
+            )
 
             exec_len = exec_geom["length"]
             stretch_ratio = (
@@ -478,6 +552,7 @@ def run_planner_benchmark(
                 max_turn_angle_rad=exec_geom["max_turn_rad"],
                 min_clearance=min_clearance,
                 **risk_stats,
+                **track_states,
             )
             results[spec.name].append(trial)
 
@@ -509,7 +584,9 @@ def run_planner_benchmark(
         base_seed=base_seed,
         baseline_planner=baseline_planner or (planners[0].name if planners else None),
         extra_meta={
-            "agent_speed": agent_speed,
+            "agent_speed": vehicle_cfg.cruise_speed_fps if vehicle_cfg else agent_speed,
+            "vehicle_cfg": vehicle_cfg.to_dict() if vehicle_cfg is not None else None,
+            "sm_ft": sm_ft,
             "max_time": max_time,
             "risk_resolution": risk_resolution,
             "static_dclear": static_dclear,

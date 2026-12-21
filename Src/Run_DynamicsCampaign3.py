@@ -12,7 +12,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import wilcoxon
 
-from Agent import HolonomicAgent
+from Agent import HolonomicAgent, VehicleConfig, build_agent
 from BenchmarkRunner import WorldGenConfig, generate_mc_world
 from HeadlessRunner import DynamicSimConfig, GroundTruthIntruder, run_sim
 from ProgressBar import SimulationProgressBar
@@ -306,6 +306,7 @@ def run_campaign3(
     base_seed: int = 5000,
     output_root: Optional[Path] = None,
     show_plot: bool = False,
+    vehicle_cfg: Optional[VehicleConfig] = None,
 ) -> Path:
     # Frozen 1-nmi static clutter specification (matching Campaign 1 hold-out benchmark)
     world_cfg = WorldGenConfig(
@@ -425,14 +426,21 @@ def run_campaign3(
                     world = generate_mc_world(world_cfg, seed=map_seed)
                     world.Traffic = []
 
-                    agent = HolonomicAgent(
-                        position=world.Start.copy(),
-                        velocity=np.zeros(2, dtype=np.float64),
-                        current_trgt=world.Goal.copy(),
-                        world=world,
-                        radius=5.0,
-                        speed=own_speed,
-                    )
+                    if vehicle_cfg is None:
+                        agent = HolonomicAgent(
+                            position=world.Start.copy(),
+                            velocity=np.zeros(2, dtype=np.float64),
+                            current_trgt=world.Goal.copy(),
+                            world=world,
+                            radius=5.0,
+                            speed=own_speed,
+                        )
+                    else:
+                        agent = build_agent(
+                            world=world,
+                            vehicle_cfg=vehicle_cfg,
+                            start_heading=0.0,
+                        )
                     agent.planner = RiskAwareRRTStar_Planner(
                         world=world,
                         name=label,

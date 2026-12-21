@@ -68,6 +68,15 @@ class TrialResult:
     exposed_pct: Optional[float] = None          # % of flight time with risk > threshold
     risk_integral_dist: Optional[float] = None   # diagnostic only: sum(seg_risk * ds)
 
+    # Phase 2 fixed-wing trackability metrics (None for HolonomicAgent)
+    cte_mean_ft: Optional[float] = None
+    cte_p95_ft: Optional[float] = None
+    cte_max_ft: Optional[float] = None
+    cte_within_sm_pct: Optional[float] = None
+    turn_sat_frac: Optional[float] = None
+    omega_rms_rad_s: Optional[float] = None
+    exec_plan_len_ratio: Optional[float] = None
+
 
 # ---------------------------------------------------------------------------
 # Numeric & JSON Helpers

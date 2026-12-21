@@ -7,7 +7,8 @@ from matplotlib.patches import Circle, Patch
 from matplotlib.ticker import MaxNLocator
 import numpy as np
 
-from Agent import HolonomicAgent
+from Agent import HolonomicAgent, DubinsAgent, VehicleConfig, build_agent
+
 from HeadlessRunner import DynamicSimConfig, GroundTruthIntruder, run_sim
 from Risk_Eval import make_belief_builder, make_traffic_risk_monitor
 from RiskAwareRRTStar import RiskAwareRRTStar_Planner
@@ -18,6 +19,7 @@ from TrialPlotter import AIAA_RC_PARAMS
 def run_layer1_crossing(
     save_dir: Optional[Path] = None,
     show: bool = True,
+    vehicle_cfg: Optional[VehicleConfig] = None,
 ) -> None:
     bounds = ((0.0, 2000.0), (0.0, 2000.0))
     start = np.array([200.0, 1000.0], dtype=np.float64)
@@ -53,14 +55,19 @@ def run_layer1_crossing(
 
     for label, enable_replan, det_traf, w_traf, w_risk in configs:
         world = World(Bounds=bounds, Start=start.copy(), Goal=goal.copy(), Obstacles=[], Traffic=[])
-        agent = HolonomicAgent(
-            position=start.copy(),
-            velocity=np.zeros(2, dtype=np.float64),
-            current_trgt=goal.copy(),
-            world=world,
-            radius=5.0,
-            speed=own_speed,
+        vehicle_cfg = VehicleConfig(
+            vehicle_type="fixed_wing",
+            cruise_speed_fps=own_speed,
+            radius_ft=5.0,
+            bank_limit_deg=30.0,
+            planner_bank_limit_deg=25.0,
         )
+        agent = build_agent(
+            world=world,
+            vehicle_cfg=vehicle_cfg,
+            start_heading=0.0,
+        )
+        
         agent.planner = RiskAwareRRTStar_Planner(
             world=world,
             name=label,
@@ -121,9 +128,17 @@ def run_layer1_crossing(
         status = log.collision_type or ("LOS_VIOLATION" if log.sep_violation else ("OK" if log.success else "FAIL"))
         cpa = log.min_traffic_sep_ft if log.min_traffic_sep_ft is not None else float("nan")
 
+        max_cte = max(log.cte_history_ft, default=0.0)
+        sat_pct = (
+            100.0 * float(np.mean(np.abs(log.omega_history_rad_s[1:]) >= 0.99 * log.omega_max_rad_s))
+            if log.omega_max_rad_s and len(log.omega_history_rad_s) > 1
+            else 0.0
+        )
+
         print(
             f"{label:<28} | {str(log.success):<5} | {status:<18} | {cpa:10.1f} | "
             f"{len(accepted_rp):>2}/{len(log.replan_events):<4} | {max_tc:8.3f} | {side:>10}"
+            f" | MaxCTE={max_cte:6.1f} ft | SatOmega={sat_pct:5.1f}%"
         )
 
         if log.replan_events:

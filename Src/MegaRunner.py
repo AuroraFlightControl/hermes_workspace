@@ -13,6 +13,7 @@ for _var in (
 ):
     os.environ.setdefault(_var, "1")
 
+
 import matplotlib
 matplotlib.use("Agg")
 
@@ -38,6 +39,7 @@ from SimpleAStar import AStarGridPlanner
 from SimpleRRT import RRT_Planner
 from SimpleRRTStar import RRTStar_Planner
 from VerifyDynamic_Layer1 import run_layer1_crossing
+from Agent import VehicleConfig
 
 
 # Locked paper-wide parameters (single source of truth)
@@ -60,7 +62,7 @@ def _static_world_cfg() -> WorldGenConfig:
     )
 
 
-def run_campaign0_weight_sweep(n_trials: int, out_root: Path) -> Path:
+def run_campaign0_weight_sweep(n_trials: int, out_root: Path, vehicle_cfg: VehicleConfig) -> Path:
     common_rrt = {
         "step_size": 50.0,
         "max_iter": 10000,
@@ -101,11 +103,12 @@ def run_campaign0_weight_sweep(n_trials: int, out_root: Path) -> Path:
         generate_plots=True,
         output_root=out_root,
         log_per_run=False,
+        vehicle_cfg=vehicle_cfg,
     )
     return Path(run_dir)
 
 
-def run_campaign1_static_holdout(n_trials: int, out_root: Path) -> Path:
+def run_campaign1_static_holdout(n_trials: int, out_root: Path, vehicle_cfg: VehicleConfig) -> Path:
     planners = [
         PlannerSpec("A* (res=10)", AStarGridPlanner, {"resolution": 10.0, "SM": 10.0, "vehicle_radius": 0.0}),
         PlannerSpec("A* (res=25)", AStarGridPlanner, {"resolution": 25.0, "SM": 10.0, "vehicle_radius": 0.0}),
@@ -166,35 +169,38 @@ def run_campaign1_static_holdout(n_trials: int, out_root: Path) -> Path:
         generate_plots=True,
         output_root=out_root,
         log_per_run=False,
+        vehicle_cfg=vehicle_cfg,
     )
     return Path(run_dir)
 
 
-def run_dynamic_layer1(out_root: Path) -> Path:
+def run_dynamic_layer1(out_root: Path, vehicle_cfg: VehicleConfig) -> Path:
     fig_dir = out_root / "C2a_Layer1_Verification"
     fig_dir.mkdir(parents=True, exist_ok=True)
-    run_layer1_crossing(save_dir=fig_dir, show=False)
+    run_layer1_crossing(save_dir=fig_dir, show=False, vehicle_cfg=vehicle_cfg)
     return fig_dir
 
 
-def run_campaign2_crossing(n_trials: int, out_root: Path) -> Path:
+def run_campaign2_crossing(n_trials: int, out_root: Path, vehicle_cfg: VehicleConfig) -> Path:
     return Path(
         run_campaign1(
             n_trials=n_trials,
             base_seed=2000,
             output_root=out_root,
             show_plot=False,
+            vehicle_cfg=vehicle_cfg,
         )
     )
 
 
-def run_campaign3_clutter_multi(n_trials: int, out_root: Path) -> Path:
+def run_campaign3_clutter_multi(n_trials: int, out_root: Path, vehicle_cfg: VehicleConfig) -> Path:
     return Path(
         run_campaign3(
             n_trials=n_trials,
             base_seed=5000,
             output_root=out_root,
             show_plot=False,
+            vehicle_cfg=vehicle_cfg,
         )
     )
 
@@ -203,7 +209,23 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Consecutive SciTech benchmark suite runner.")
     parser.add_argument("--trials", type=int, default=10, help="Trials per level/campaign (use 100 for final run).")
     parser.add_argument("--tag", type=str, default="SERVER_CLEAN", help="Suffix tag for master output folder.")
+    parser.add_argument("--vehicle", type=str, choices=("quad", "fixed_wing"), default="quad", help="Vehicle type for dynamic campaigns.")
+    parser.add_argument("--speed", type=float, default=AGENT_SPEED, help="Vehicle speed (fps) for dynamic campaigns.")
+    parser.add_argument("--bank-limit", type=float, default=30.0, help="Bank limit (deg) for fixed-wing vehicle.")
+    parser.add_argument("--planner-bank-limit", type=float, default=25.0, help="Planner bank limit (deg) for fixed-wing vehicle.")
+    parser.add_argument("--l1-lookahead", type=float, default=105.0, help="L1 Guidance lookahead distance (ft) for fixed-wing vehicle.")
+    parser.add_argument("--roll-tau", type=float, default=0.0, help="Roll time constant (s) for fixed-wing vehicle.")
+    parser.add_argument("--campaigns", nargs='+', default=None, help="Optional list of campaigns to run (default: all)")
     args = parser.parse_args()
+
+    vehicle_cfg = VehicleConfig(
+        vehicle_type=args.vehicle,
+        cruise_speed_fps=args.speed,
+        bank_limit_deg=args.bank_limit,
+        planner_bank_limit_deg=args.planner_bank_limit,
+        l1_lookahead_ft=args.l1_lookahead,
+        roll_time_const_s=args.roll_tau,
+    )
 
     configure_logging(logging.INFO)
 
@@ -231,12 +253,16 @@ def main() -> None:
     }
 
     suite = [
-        ("Campaign0_WeightSweep",   lambda: run_campaign0_weight_sweep(args.trials, session_dir)),
-        ("Campaign1_StaticHoldout", lambda: run_campaign1_static_holdout(args.trials, session_dir)),
-        ("DynamicVerify_Layer1",    lambda: run_dynamic_layer1(session_dir)),
-        ("Campaign2_CrossingSweep", lambda: run_campaign2_crossing(args.trials, session_dir)),
-        ("Campaign3_ClutterMulti",  lambda: run_campaign3_clutter_multi(args.trials, session_dir)),
+        ("Campaign0_WeightSweep",   lambda: run_campaign0_weight_sweep(args.trials, session_dir, vehicle_cfg)),
+        ("Campaign1_StaticHoldout", lambda: run_campaign1_static_holdout(args.trials, session_dir, vehicle_cfg)),
+        ("DynamicVerify_Layer1",    lambda: run_dynamic_layer1(session_dir, vehicle_cfg)),
+        ("Campaign2_CrossingSweep", lambda: run_campaign2_crossing(args.trials, session_dir, vehicle_cfg)),
+        ("Campaign3_ClutterMulti",  lambda: run_campaign3_clutter_multi(args.trials, session_dir, vehicle_cfg)),
     ]
+
+    if args.campaigns:
+        selected = set(args.campaigns)
+        suite = [(name, fn) for name, fn in suite if name in selected]
 
     t_suite_0 = time.perf_counter()
     for name, fn in suite:

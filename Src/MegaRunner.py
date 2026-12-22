@@ -32,6 +32,7 @@ import numpy as np
 
 from BenchmarkRunner import PlannerSpec, WorldGenConfig, run_planner_benchmark
 from RiskAwareRRTStar import RiskAwareRRTStar_Planner
+from DubinsRiskAwareRRTStar import DubinsRiskAwareRRTStar_Planner
 from Run_DynamicsCampaign1 import run_campaign1
 from Run_DynamicsCampaign3 import run_campaign3
 from Run_MonteCarlo import configure_logging
@@ -108,7 +109,8 @@ def run_campaign0_weight_sweep(n_trials: int, out_root: Path, vehicle_cfg: Vehic
     return Path(run_dir)
 
 
-def run_campaign1_static_holdout(n_trials: int, out_root: Path, vehicle_cfg: VehicleConfig) -> Path:
+def run_campaign1_static_holdout(n_trials: int, out_root: Path, vehicle_cfg: VehicleConfig, use_dubins: bool = False,
+                                 dubins_step: float = 90.0, dubins_radius: float = 240.0) -> Path:
     planners = [
         PlannerSpec("A* (res=10)", AStarGridPlanner, {"resolution": 10.0, "SM": 10.0, "vehicle_radius": 0.0}),
         PlannerSpec("A* (res=25)", AStarGridPlanner, {"resolution": 25.0, "SM": 10.0, "vehicle_radius": 0.0}),
@@ -154,6 +156,27 @@ def run_campaign1_static_holdout(n_trials: int, out_root: Path, vehicle_cfg: Veh
         ),
     ]
 
+    if use_dubins:
+        planners.append(
+            PlannerSpec(
+                "Dubins Risk-Aware RRT* (step=90.0)",
+                DubinsRiskAwareRRTStar_Planner,
+                {
+                    "step_size": dubins_step,
+                    "max_iter": 10000,
+                    "max_time": STATIC_MAX_TIME_CAP,
+                    "search_radius": dubins_radius,
+                    "vehicle_radius": vehicle_cfg.radius_ft,
+                    "vehicle_speed": AGENT_SPEED,
+                    "planner_bank_limit_deg": vehicle_cfg.planner_bank_limit_deg,
+                    "static_dclear": STATIC_DCLEAR,
+                    "w_risk": LOCKED_W_RISK,
+                    "collision_step": 10.0,
+                    "SM": 10.0,
+                },
+            )
+        )
+
     _, run_dir = run_planner_benchmark(
         world_cfg=_static_world_cfg(),
         planners=planners,
@@ -174,14 +197,19 @@ def run_campaign1_static_holdout(n_trials: int, out_root: Path, vehicle_cfg: Veh
     return Path(run_dir)
 
 
-def run_dynamic_layer1(out_root: Path, vehicle_cfg: VehicleConfig) -> Path:
+def run_dynamic_layer1(out_root: Path, vehicle_cfg: VehicleConfig, use_dubins: bool = False, dubins_step: float = 90.0, dubins_radius: float = 240.0) -> Path:
     fig_dir = out_root / "C2a_Layer1_Verification"
     fig_dir.mkdir(parents=True, exist_ok=True)
-    run_layer1_crossing(save_dir=fig_dir, show=False, vehicle_cfg=vehicle_cfg)
+
+    if use_dubins:
+        from VerifyDubins_Layer1 import run_dubins_layer1_crossing
+        run_dubins_layer1_crossing(save_dir=fig_dir, show=False, vehicle_cfg=vehicle_cfg)
+    else:
+        run_layer1_crossing(save_dir=fig_dir, show=False, vehicle_cfg=vehicle_cfg)
     return fig_dir
 
 
-def run_campaign2_crossing(n_trials: int, out_root: Path, vehicle_cfg: VehicleConfig) -> Path:
+def run_campaign2_crossing(n_trials: int, out_root: Path, vehicle_cfg: VehicleConfig, use_dubins: bool = False, dubins_step: float = 90.0, dubins_radius: float = 240.0) -> Path:
     return Path(
         run_campaign1(
             n_trials=n_trials,
@@ -189,11 +217,14 @@ def run_campaign2_crossing(n_trials: int, out_root: Path, vehicle_cfg: VehicleCo
             output_root=out_root,
             show_plot=False,
             vehicle_cfg=vehicle_cfg,
+            use_dubins=use_dubins,
+            dubins_step=dubins_step,
+            dubins_radius=dubins_radius
         )
     )
 
 
-def run_campaign3_clutter_multi(n_trials: int, out_root: Path, vehicle_cfg: VehicleConfig) -> Path:
+def run_campaign3_clutter_multi(n_trials: int, out_root: Path, vehicle_cfg: VehicleConfig, use_dubins: bool = False, dubins_step: float = 90.0, dubins_radius: float = 240.0) -> Path:
     return Path(
         run_campaign3(
             n_trials=n_trials,
@@ -201,6 +232,9 @@ def run_campaign3_clutter_multi(n_trials: int, out_root: Path, vehicle_cfg: Vehi
             output_root=out_root,
             show_plot=False,
             vehicle_cfg=vehicle_cfg,
+            use_dubins=use_dubins,
+            dubins_step=dubins_step,
+            dubins_radius=dubins_radius
         )
     )
 
@@ -216,6 +250,15 @@ def main() -> None:
     parser.add_argument("--l1-lookahead", type=float, default=105.0, help="L1 Guidance lookahead distance (ft) for fixed-wing vehicle.")
     parser.add_argument("--roll-tau", type=float, default=0.0, help="Roll time constant (s) for fixed-wing vehicle.")
     parser.add_argument("--campaigns", nargs='+', default=None, help="Optional list of campaigns to run (default: all)")
+    parser.add_argument(
+        "--planner",
+        type=str,
+        choices=("holonomic", "dubins"),
+        default="holonomic",
+        help="Planner family for dynamic campaigns (and Dubins inclusion in C1).",
+    )
+    parser.add_argument("--dubins-step", type=float, default=90.0, help="Dubins step_size [ft].")
+    parser.add_argument("--dubins-radius", type=float, default=240.0, help="Dubins search_radius [ft].")
     args = parser.parse_args()
 
     vehicle_cfg = VehicleConfig(
@@ -233,13 +276,22 @@ def main() -> None:
         logging.getLogger(noisy_logger).setLevel(logging.WARNING)
 
     stamp = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
-    session_dir = Path(__file__).resolve().parent / "results" / f"{stamp}_{args.tag}_n{args.trials}"
+    use_dubins = (args.planner == "dubins")
+    session_dir = (
+        Path(__file__).resolve().parent
+        / "results"
+        / f"{stamp}_{args.vehicle}_{args.planner}_{args.tag}_n{args.trials}"
+    )
     session_dir.mkdir(parents=True, exist_ok=True)
+
 
     manifest = {
         "started_at": datetime.now().isoformat(),
         "trials_per_campaign": args.trials,
         "locked_w_risk": LOCKED_W_RISK,
+        "planner_mode": args.planner,
+        "vehicle_cfg": vehicle_cfg.to_dict(),
+        "dubins_cfg": {"step_size": args.dubins_step, "search_radius": args.dubins_radius} if use_dubins else None,
         "environment": {
             "hostname": platform.node(),
             "platform": platform.platform(),

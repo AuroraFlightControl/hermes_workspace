@@ -12,6 +12,7 @@ import numpy as np
 import pandas as pd
 from scipy.stats import wilcoxon
 
+from DubinsRiskAwareRRTStar import DubinsRiskAwareRRTStar_Planner
 from ProgressBar import SimulationProgressBar
 
 from Agent import HolonomicAgent, VehicleConfig, build_agent
@@ -20,6 +21,8 @@ from Risk_Eval import make_belief_builder, make_traffic_risk_monitor
 from RiskAwareRRTStar import RiskAwareRRTStar_Planner
 from SimpleWorld import World
 from TrialPlotter import AIAA_RC_PARAMS
+
+from BenchmarkRunner import evaluate_trackability_metrics
 
 
 # ---------------------------------------------------------------------------
@@ -169,11 +172,14 @@ def run_campaign1(
     output_root: Optional[Path] = None,
     show_plot: bool = False,
     vehicle_cfg: Optional[VehicleConfig] = None,
+    use_dubins: bool = False,
+    dubins_step: float = 90.0,
+    dubins_radius: float = 240.0,
 ) -> Path:
     bounds = ((0.0, 2000.0), (0.0, 2000.0))
     start = np.array([200.0, 1000.0], dtype=np.float64)
     goal = np.array([1800.0, 1000.0], dtype=np.float64)
-    own_speed = 40.0
+    own_speed = float(vehicle_cfg.cruise_speed_fps) if vehicle_cfg is not None else 40.0
     dt = 0.05
     max_sim_time = 80.0
 
@@ -196,6 +202,7 @@ def run_campaign1(
         "campaign": "DYNAMIC_CAMPAIGN1_PERPENDICULAR_CROSSING",
         "n_trials_per_tier": n_trials,
         "base_seed": base_seed,
+        "vehicle_cfg": vehicle_cfg.to_dict() if vehicle_cfg is not None else None,
         "bounds": bounds,
         "own_speed_ft_s": own_speed,
         "dt_s": dt,
@@ -261,27 +268,52 @@ def run_campaign1(
                             start_heading=0.0,
                         )
 
-                    agent.planner = RiskAwareRRTStar_Planner(
-                        world=world,
-                        name=label,
-                        max_iter=4000,
-                        max_time=replan_budget_s,
-                        step_size=50.0,
-                        search_radius=120.0,
-                        vehicle_speed=own_speed,
-                        collision_step=10.0,
-                        predict_step=predict_step,
-                        SM=10.0,
-                        static_dclear=100.0,
-                        traf_min_sep=d_min_planner,
-                        max_traffic_horizon=plan_horizon_s if enable_replan else 0.0,
-                        deterministic_traffic=det_traf,
-                        w_dis=1.0,
-                        w_risk=w_risk,
-                        w_static=0.0,
-                        w_traf=w_traf,
-                        seed=planner_seed,
-                    )
+                    if use_dubins:
+                        agent.planner = DubinsRiskAwareRRTStar_Planner(
+                            world=world,
+                            name=label,
+                            max_iter=4000,          # 4000 in C2, 10000 in C3
+                            max_time=replan_budget_s,          # replan_budget_s in C2, init_plan_budget_s in C3
+                            step_size=dubins_step,
+                            search_radius=dubins_radius,
+                            vehicle_radius=vehicle_cfg.radius_ft if vehicle_cfg else 5.0,
+                            vehicle_speed=own_speed,
+                            planner_bank_limit_deg=vehicle_cfg.planner_bank_limit_deg if vehicle_cfg else 25.0,
+                            collision_step=10.0,
+                            predict_step=predict_step,
+                            SM=10.0,
+                            static_dclear=100.0,
+                            traf_min_sep=d_min_planner,
+                            max_traffic_horizon=plan_horizon_s if enable_replan else 0.0,
+                            deterministic_traffic=det_traf,
+                            w_dis=1.0,
+                            w_risk=w_risk,
+                            w_static=0.0,
+                            w_traf=w_traf,
+                            seed=planner_seed,
+                        )
+                    else:
+                        agent.planner = RiskAwareRRTStar_Planner(
+                            world=world,
+                            name=label,
+                            max_iter=4000,
+                            max_time=replan_budget_s,
+                            step_size=50.0,
+                            search_radius=120.0,
+                            vehicle_speed=own_speed,
+                            collision_step=10.0,
+                            predict_step=predict_step,
+                            SM=10.0,
+                            static_dclear=100.0,
+                            traf_min_sep=d_min_planner,
+                            max_traffic_horizon=plan_horizon_s if enable_replan else 0.0,
+                            deterministic_traffic=det_traf,
+                            w_dis=1.0,
+                            w_risk=w_risk,
+                            w_static=0.0,
+                            w_traf=w_traf,
+                            seed=planner_seed,
+                        )
 
                     dyn_cfg = DynamicSimConfig(
                         intruders=[intr_template],
@@ -315,6 +347,8 @@ def run_campaign1(
 
                     traj = np.asarray([s[:2] for s in log.agent_trajectory], dtype=np.float64)
                     exec_len = float(np.sum(np.linalg.norm(np.diff(traj, axis=0), axis=1))) if len(traj) > 1 else float("nan")
+                    track = evaluate_trackability_metrics(sim_log=log, sm_ft=10.0, planned_path_len=None, executed_path_len=exec_len)
+
 
                     if len(traj) > 0:
                         cross_idx = int(np.argmin(np.abs(traj[:, 0] - x_cross)))
@@ -366,6 +400,7 @@ def run_campaign1(
                             "mean_replan_tc_s": mean_rp_tc,
                             "max_replan_tc_s": max_rp_tc,
                             "collision_type": log.collision_type or "NONE",
+                            **track,
                         }
                     )
 
@@ -455,6 +490,18 @@ def summarize_and_print(df: pd.DataFrame, out_dir: Path) -> pd.DataFrame:
             dl_pct = (100.0 * tot_ok / tot_rp) if tot_rp > 0 else 100.0
             p95_tc = float(np.percentile(pdf["max_replan_tc_s"], 95)) if tot_rp > 0 else 0.0
 
+            cf_df = pdf[pdf["collision_free_goal"]]
+            has_fw = "cte_mean_ft" in pdf.columns and pdf["cte_mean_ft"].notna().any()
+            if has_fw and len(cf_df) > 0:
+                cte_mean = float(cf_df["cte_mean_ft"].mean())
+                cte_p95 = float(cf_df["cte_p95_ft"].mean())
+                cte_max = float(cf_df["cte_max_ft"].max())
+                cte_in_sm = float(cf_df["cte_within_sm_pct"].mean())
+                sat_pct = float(100.0 * cf_df["turn_sat_frac"].mean())
+                omega_rms = float(cf_df["omega_rms_rad_s"].mean())
+            else:
+                cte_mean = cte_p95 = cte_max = cte_in_sm = sat_pct = omega_rms = float("nan")
+
             print(
                 f"{tier['name']:<26} | {label:<26} | {safe_pct:8.1f}% | {cf_pct:8.1f}% | "
                 f"{cpa_mean:7.1f} / {cpa_p05:6.1f} | {pif:6.3f} | {pass_n_pct:5.1f}% | "
@@ -482,6 +529,12 @@ def summarize_and_print(df: pd.DataFrame, out_dir: Path) -> pd.DataFrame:
                     "mean_replan_soft": mean_s,
                     "deadline_compliance_pct": dl_pct,
                     "p95_max_tc_s": p95_tc,
+                    "cte_mean_ft": cte_mean,
+                    "cte_p95_ft": cte_p95,
+                    "cte_max_ft": cte_max,
+                    "cte_within_sm_pct": cte_in_sm,
+                    "turn_sat_pct": sat_pct,
+                    "omega_rms_rad_s": omega_rms,
                 }
             )
         print("-" * 130)

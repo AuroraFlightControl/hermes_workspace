@@ -63,7 +63,7 @@ def _static_world_cfg() -> WorldGenConfig:
     )
 
 
-def run_campaign0_weight_sweep(n_trials: int, out_root: Path, vehicle_cfg: VehicleConfig) -> Path:
+def run_campaign0_weight_sweep(n_trials: int, out_root: Path, vehicle_cfg: VehicleConfig, use_dubins: bool = False, dubins_step: float = 90.0, dubins_radius: float = 240.0) -> Path:
     common_rrt = {
         "step_size": 50.0,
         "max_iter": 10000,
@@ -88,6 +88,25 @@ def run_campaign0_weight_sweep(n_trials: int, out_root: Path, vehicle_cfg: Vehic
             for w in (0.0, 0.5, 1.0, 2.0, 3.5, 10.0, 25.0, 50.0)
         ],
     ]
+
+    if use_dubins:
+        planners.extend([
+            PlannerSpec(
+                f"Dubins Risk-Aware RRT* (w_risk={w})",
+                DubinsRiskAwareRRTStar_Planner,
+                {
+                    **common_rrt,
+                    "step_size": dubins_step,
+                    "search_radius": dubins_radius,
+                    "vehicle_radius": vehicle_cfg.radius_ft,
+                    "vehicle_speed": AGENT_SPEED,
+                    "planner_bank_limit_deg": vehicle_cfg.planner_bank_limit_deg,
+                    "static_dclear": STATIC_DCLEAR,
+                    "w_risk": w,
+                },
+            )
+            for w in (0.0, 0.5, 1.0, 2.0, 3.5, 10.0, 25.0, 50.0)
+        ])
 
     _, run_dir = run_planner_benchmark(
         world_cfg=_static_world_cfg(),
@@ -305,11 +324,11 @@ def main() -> None:
     }
 
     suite = [
-        ("Campaign0_WeightSweep",   lambda: run_campaign0_weight_sweep(args.trials, session_dir, vehicle_cfg)),
-        ("Campaign1_StaticHoldout", lambda: run_campaign1_static_holdout(args.trials, session_dir, vehicle_cfg)),
-        ("DynamicVerify_Layer1",    lambda: run_dynamic_layer1(session_dir, vehicle_cfg)),
-        ("Campaign2_CrossingSweep", lambda: run_campaign2_crossing(args.trials, session_dir, vehicle_cfg)),
-        ("Campaign3_ClutterMulti",  lambda: run_campaign3_clutter_multi(args.trials, session_dir, vehicle_cfg)),
+        ("Campaign0_WeightSweep",   lambda: run_campaign0_weight_sweep(args.trials, session_dir, vehicle_cfg, use_dubins, args.dubins_step, args.dubins_radius)),
+        ("Campaign1_StaticHoldout", lambda: run_campaign1_static_holdout(args.trials, session_dir, vehicle_cfg, use_dubins, args.dubins_step, args.dubins_radius)),
+        ("DynamicVerify_Layer1",    lambda: run_dynamic_layer1(session_dir, vehicle_cfg, use_dubins, args.dubins_step, args.dubins_radius)),
+        ("Campaign2_CrossingSweep", lambda: run_campaign2_crossing(args.trials, session_dir, vehicle_cfg, use_dubins, args.dubins_step, args.dubins_radius)),
+        ("Campaign3_ClutterMulti",  lambda: run_campaign3_clutter_multi(args.trials, session_dir, vehicle_cfg, use_dubins, args.dubins_step, args.dubins_radius)),
     ]
 
     if args.campaigns:

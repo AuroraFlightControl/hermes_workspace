@@ -97,6 +97,7 @@ def run_campaign0_weight_sweep(n_trials: int, out_root: Path, vehicle_cfg: Vehic
                 {
                     **common_rrt,
                     "step_size": dubins_step,
+                    "max_time": STATIC_MAX_TIME_CAP,
                     "search_radius": dubins_radius,
                     "vehicle_radius": vehicle_cfg.radius_ft,
                     "vehicle_speed": AGENT_SPEED,
